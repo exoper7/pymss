@@ -1,8 +1,10 @@
 import sys
 import os
 import csv
+import random
 import socket
 import struct
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -11,13 +13,16 @@ from datetime import datetime
 import serial
 import serial.tools.list_ports # Do wykrywania portów COM
 from PyQt6.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QFormLayout,
-    QGroupBox, QLineEdit, QPushButton, QComboBox, QLabel, QCheckBox,
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QGridLayout, QFrame, QSplitter,
+    QLineEdit, QPushButton, QToolButton, QButtonGroup, QComboBox, QLabel, QCheckBox, QMenu,
     QTableWidget, QTableWidgetItem, QDialog, QDialogButtonBox, QAbstractItemView,
     QMessageBox, QSpinBox, QPlainTextEdit, QFileDialog
 )
-from PyQt6.QtCore import Qt, QTimer, QObject, pyqtSignal
-from PyQt6.QtGui import QIcon, QColor, QFont, QTextCursor, QTextCharFormat, QKeySequence, QShortcut
+from PyQt6.QtCore import Qt, QTimer, QObject, QRect, QPointF, pyqtSignal
+from PyQt6.QtGui import (
+    QIcon, QColor, QFont, QFontDatabase, QPainter, QPalette, QPen, QPixmap, QPolygonF,
+    QTextCursor, QTextCharFormat, QKeySequence, QShortcut
+)
 
 
 def resource_path(name):
@@ -222,6 +227,33 @@ class IgnoreRequest(Exception):
     """Zapytanie ma pozostać bez odpowiedzi (niezdefiniowane rejestry w trybie 'ignore')."""
 
 
+RANDOM_MIN_INTERVAL_MS = 100
+
+
+@dataclass
+class RandomConfig:
+    """Generator losowych wartości rejestru: wartość z zakresu [minimum, maximum] co interval_ms."""
+    minimum: object = 0         # int lub float - zgodnie z typem rejestru (BOOL: ignorowane)
+    maximum: object = 100
+    interval_ms: int = 1000
+    decimals: int = 2           # zaokrąglenie wartości FLOAT32 / FLOAT64
+
+
+def random_value(d, cfg):
+    """Nowa losowa wartość dla definicji rejestru d."""
+    if d.dtype == "BOOL":
+        return random.random() < 0.5
+    if d.dtype.startswith("FLOAT"):
+        return round(random.uniform(cfg.minimum, cfg.maximum), cfg.decimals)
+    return random.randint(int(cfg.minimum), int(cfg.maximum))
+
+
+def describe_random(d, cfg):
+    if d.dtype == "BOOL":
+        return f"True/False · {cfg.interval_ms} ms"
+    return f"{format_value(d.dtype, cfg.minimum)} … {format_value(d.dtype, cfg.maximum)} · {cfg.interval_ms} ms"
+
+
 @dataclass(eq=False)
 class RegisterDef:
     table: str          # CO / DI / IR / HR
@@ -230,6 +262,7 @@ class RegisterDef:
     order: str = "ABCD"
     description: str = ""
     slave_id: int = 1   # urządzenie (Unit ID), do którego należy rejestr
+    random: RandomConfig = None # generator losowych wartości (None - wyłączony)
 
     @property
     def count(self):
@@ -850,6 +883,237 @@ class RtuSlaveServer(SlaveServerBase):
 
 # --- GUI ---
 
+# --- Motyw (ciemny jak w pymms; niebieski kolor wiodący odróżnia pymss od zielonego pymms) ---
+
+C_BG = "#14161b"
+C_PANEL = "#1b1e24"
+C_PANEL2 = "#21252c"
+C_BORDER = "#2b3039"
+C_TEXT = "#d8dbe2"
+C_MUTED = "#8b919d"
+C_DIM = "#5b616d"
+ACCENT = "#3D8BFD"        # niebieski kolor wiodący
+ACCENT_HOVER = "#5C9DFD"
+ACCENT_INK = "#ffffff"    # tekst na niebieskim tle
+C_SEL = "#1a2b47"         # zaznaczenie (ciemny granat)
+C_CHECKED = "#1b2a44"     # wciśnięty przycisk
+C_CHECKED_TEXT = "#cfe0ff"
+STATUS_RED = "#ff5f5f"    # kolory komunikatów
+STATUS_ORANGE = "#f2b43c"
+C_BLUE = "#79b8ff"
+C_GREEN = "#4cc38a"
+STATUS_COLORS = {"red": STATUS_RED, "green": C_GREEN, "orange": STATUS_ORANGE}
+WRITE_HIGHLIGHT = QColor(242, 180, 60, 70)   # rejestry zapisane niedawno przez mastera
+
+ACCENT_STYLESHEET = f"""
+* {{ font-family: "Segoe UI"; font-size: 9pt; color: {C_TEXT}; }}
+QMainWindow, QWidget#central, QDialog {{ background: {C_BG}; }}
+QFrame#topbar, QFrame#toolbar, QFrame#panelbar {{ background: {C_PANEL}; border-bottom: 1px solid {C_BORDER}; }}
+QFrame#sidebar {{ background: {C_PANEL}; border-right: 1px solid {C_BORDER}; }}
+QFrame#card {{ background: {C_PANEL2}; border: 1px solid {C_BORDER}; border-radius: 8px; }}
+QLabel#sectionTitle {{ color: {C_MUTED}; font-size: 8pt; font-weight: 600; letter-spacing: 1px; }}
+QLabel#appTitle {{ font-size: 11pt; font-weight: 600; }}
+QLabel#appSubtitle {{ color: {C_DIM}; }}
+QLabel#fieldLabel {{ color: {C_MUTED}; }}
+QLabel#statusDot {{ font-size: 12pt; }}
+QLabel#cardValue {{ font-size: 13pt; font-weight: 600; }}
+QLabel#cardLabel {{ color: {C_MUTED}; font-size: 8pt; }}
+QLabel#hint {{ color: {C_DIM}; }}
+
+QComboBox, QLineEdit, QSpinBox {{
+    background: {C_PANEL2}; border: 1px solid {C_BORDER}; border-radius: 6px;
+    padding: 4px 8px; selection-background-color: {ACCENT}; selection-color: {ACCENT_INK};
+}}
+QComboBox:hover, QLineEdit:hover, QSpinBox:hover {{ border-color: #3a404b; }}
+QComboBox:focus, QLineEdit:focus, QSpinBox:focus {{ border-color: {ACCENT}; }}
+QComboBox:disabled, QLineEdit:disabled, QSpinBox:disabled {{ color: {C_DIM}; background: {C_PANEL}; }}
+QComboBox::drop-down {{ border: none; width: 18px; }}
+QComboBox QAbstractItemView {{
+    background: {C_PANEL2}; border: 1px solid {C_BORDER}; selection-background-color: {C_SEL}; outline: 0;
+}}
+QSpinBox {{ padding-right: 18px; }}
+QSpinBox::up-button, QSpinBox::down-button {{ width: 16px; border: none; background: transparent; }}
+QSpinBox::up-button {{ subcontrol-position: top right; margin-top: 2px; }}
+QSpinBox::down-button {{ subcontrol-position: bottom right; margin-bottom: 2px; }}
+QSpinBox::up-button:hover, QSpinBox::down-button:hover {{ background: #2a2f38; border-radius: 3px; }}
+
+QPushButton, QToolButton {{
+    background: {C_PANEL2}; border: 1px solid {C_BORDER}; border-radius: 6px; padding: 5px 10px;
+}}
+QPushButton:hover, QToolButton:hover {{ background: #2a2f38; border-color: #3a404b; }}
+QPushButton:pressed, QToolButton:pressed {{ background: #323843; }}
+QPushButton:checked, QToolButton:checked {{ background: {C_CHECKED}; border-color: {ACCENT}; color: {C_CHECKED_TEXT}; }}
+QPushButton:disabled, QToolButton:disabled {{ color: {C_DIM}; }}
+QPushButton#primary {{ background: {ACCENT}; border-color: {ACCENT}; color: {ACCENT_INK}; font-weight: 600; padding: 5px 16px; }}
+QPushButton#primary:hover {{ background: {ACCENT_HOVER}; }}
+QPushButton#primary:disabled {{ background: #22324d; border-color: #22324d; color: #6f84a6; }}
+QPushButton#danger {{ background: #3a2026; border-color: #6b2b35; color: #ffb3b3; font-weight: 600; padding: 5px 16px; }}
+QPushButton#danger:hover {{ background: #4a2830; }}
+QPushButton#segmentLeft {{ border-top-right-radius: 0; border-bottom-right-radius: 0; padding: 5px 12px; }}
+QPushButton#segmentRight {{ border-top-left-radius: 0; border-bottom-left-radius: 0; padding: 5px 12px; margin-left: -1px; }}
+QPushButton#segmentLeft:checked, QPushButton#segmentRight:checked {{ background: {C_CHECKED}; border-color: {ACCENT}; color: {ACCENT}; font-weight: 600; }}
+
+QTableWidget, QTableView {{
+    background: {C_BG}; alternate-background-color: #171a1f; border: none;
+    gridline-color: transparent; selection-background-color: {C_SEL}; selection-color: {C_TEXT}; outline: 0;
+}}
+QHeaderView::section {{
+    background: {C_PANEL}; color: {C_MUTED}; border: none; border-bottom: 1px solid {C_BORDER};
+    border-right: 1px solid {C_BORDER}; padding: 4px 8px; font-size: 8pt; font-weight: 600;
+}}
+QTableCornerButton::section {{ background: {C_PANEL}; border: none; }}
+QPlainTextEdit {{ background: {C_BG}; border: none; selection-background-color: {ACCENT}; selection-color: {ACCENT_INK}; }}
+QCheckBox {{ spacing: 6px; }}
+QCheckBox::indicator {{ width: 14px; height: 14px; border: 1px solid #3a404b; border-radius: 4px; background: {C_PANEL2}; }}
+QCheckBox::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; }}
+QSplitter::handle {{ background: {C_BORDER}; }}
+QSplitter::handle:horizontal {{ width: 1px; }}
+QSplitter::handle:vertical {{ height: 1px; }}
+QStatusBar {{ background: {C_PANEL}; border-top: 1px solid {C_BORDER}; color: {C_MUTED}; }}
+QStatusBar QLabel {{ color: {C_MUTED}; padding: 0 8px; }}
+QStatusBar::item {{ border: none; }}
+QMenu {{ background: {C_PANEL2}; border: 1px solid {C_BORDER}; padding: 4px; }}
+QMenu::item {{ padding: 6px 20px 6px 10px; border-radius: 4px; }}
+QMenu::item:selected {{ background: {C_SEL}; }}
+QMenu::item:disabled {{ color: {C_DIM}; }}
+QMenu::separator {{ height: 1px; background: {C_BORDER}; margin: 4px 6px; }}
+QScrollBar:vertical {{ background: transparent; width: 11px; margin: 0; }}
+QScrollBar::handle:vertical {{ background: #343a45; border-radius: 4px; min-height: 30px; margin: 2px; }}
+QScrollBar::handle:vertical:hover {{ background: #454c59; }}
+QScrollBar:horizontal {{ background: transparent; height: 11px; margin: 0; }}
+QScrollBar::handle:horizontal {{ background: #343a45; border-radius: 4px; min-width: 30px; margin: 2px; }}
+QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; }}
+QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
+QToolTip {{ background: {C_PANEL2}; color: {C_TEXT}; border: 1px solid {C_BORDER}; padding: 4px; }}
+QMessageBox QLabel {{ color: {C_TEXT}; }}
+"""
+
+
+def rgba(hex_color, alpha):
+    c = QColor(hex_color)
+    return f"rgba({c.red()},{c.green()},{c.blue()},{alpha})"
+
+
+def pill_style(color):
+    """Styl przełącznika-'pigułki' (filtry logu) w danym kolorze."""
+    return (f"QPushButton {{ border-radius: 12px; padding: 3px 12px; color: {C_DIM};"
+            f" background: transparent; border: 1px solid {C_BORDER}; }}"
+            f"QPushButton:hover {{ border-color: {rgba(color, 0.6)}; }}"
+            f"QPushButton:checked {{ color: {color}; background: {rgba(color, 0.13)}; border-color: {rgba(color, 0.55)}; }}")
+
+
+def apply_theme(app):
+    """Ciemna paleta Fusion + arkusz stylów aplikacji."""
+    app.setStyle("Fusion")
+    pal = QPalette()
+    for role, col in (
+        (QPalette.ColorRole.Window, C_BG), (QPalette.ColorRole.Base, C_BG),
+        (QPalette.ColorRole.AlternateBase, "#171a1f"), (QPalette.ColorRole.Button, C_PANEL2),
+        (QPalette.ColorRole.Text, C_TEXT), (QPalette.ColorRole.WindowText, C_TEXT),
+        (QPalette.ColorRole.ButtonText, C_TEXT), (QPalette.ColorRole.Highlight, C_SEL),
+        (QPalette.ColorRole.HighlightedText, C_TEXT), (QPalette.ColorRole.ToolTipBase, C_PANEL2),
+        (QPalette.ColorRole.ToolTipText, C_TEXT), (QPalette.ColorRole.PlaceholderText, C_DIM),
+    ):
+        pal.setColor(role, QColor(col))
+    app.setPalette(pal)
+    app.setStyleSheet(ACCENT_STYLESHEET + theme_images_qss()
+                      + f'QTableWidget, QPlainTextEdit {{ font-family: "{mono_family()}"; }}')
+
+
+def theme_images_qss():
+    """Strzałki list/pól liczbowych i znacznik checkboxa - QSS przyjmuje tylko pliki, więc są rysowane do katalogu tymczasowego."""
+    folder = os.path.join(tempfile.gettempdir(), "pymss_theme")
+    os.makedirs(folder, exist_ok=True)
+
+    def draw(name, color, painter_fn, w=10, h=10):
+        path = os.path.join(folder, name)
+        pm = QPixmap(w * 2, h * 2)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.scale(2, 2)
+        painter_fn(p, QColor(color))
+        p.end()
+        pm.save(path)
+        return path.replace("\\", "/")
+
+    def arrow(up):
+        def fn(p, color):
+            pen = QPen(color, 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            p.setPen(pen)
+            if up:
+                p.drawPolyline(QPolygonF([QPointF(2, 6.5), QPointF(5, 3.5), QPointF(8, 6.5)]))
+            else:
+                p.drawPolyline(QPolygonF([QPointF(2, 3.5), QPointF(5, 6.5), QPointF(8, 3.5)]))
+        return fn
+
+    def check(p, color):
+        pen = QPen(color, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.drawPolyline(QPolygonF([QPointF(2.5, 5.2), QPointF(4.4, 7.2), QPointF(7.8, 3)]))
+
+    up, down = draw("up.png", C_MUTED, arrow(True)), draw("down.png", C_MUTED, arrow(False))
+    up_dis, down_dis = draw("up_dis.png", C_DIM, arrow(True)), draw("down_dis.png", C_DIM, arrow(False))
+    tick = draw("check.png", ACCENT_INK, check)
+    return f"""
+QSpinBox::up-arrow {{ image: url({up}); width: 10px; height: 10px; }}
+QSpinBox::down-arrow {{ image: url({down}); width: 10px; height: 10px; }}
+QSpinBox::up-arrow:disabled {{ image: url({up_dis}); }}
+QSpinBox::down-arrow:disabled {{ image: url({down_dis}); }}
+QComboBox::down-arrow {{ image: url({down}); width: 10px; height: 10px; margin-right: 6px; }}
+QComboBox::down-arrow:disabled {{ image: url({down_dis}); }}
+QCheckBox::indicator:checked {{ image: url({tick}); }}
+"""
+
+
+_ICON_FONT = None
+
+def icon(glyph, color=C_TEXT, size=16):
+    """Ikona z fontu Segoe Fluent Icons / Segoe MDL2 Assets (Windows 10/11)."""
+    global _ICON_FONT
+    if _ICON_FONT is None:
+        families = QFontDatabase.families()
+        _ICON_FONT = next((f for f in ("Segoe Fluent Icons", "Segoe MDL2 Assets") if f in families), "")
+    if not _ICON_FONT:
+        return QIcon()
+    result = QIcon()
+    for scale in (1, 2):
+        pm = QPixmap(size * scale, size * scale)
+        pm.setDevicePixelRatio(scale)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        f = QFont(_ICON_FONT)
+        f.setPixelSize(int(size * 0.8))
+        p.setFont(f)
+        p.setPen(QColor(color))
+        p.drawText(QRect(0, 0, size, size), Qt.AlignmentFlag.AlignCenter, glyph)
+        p.end()
+        result.addPixmap(pm)
+    return result
+
+G_REFRESH, G_PLAY, G_STOP, G_DELETE, G_SAVE = "", "", "", "", ""
+G_DOWN, G_LIST, G_PAUSE, G_ADD, G_EDIT = "", "", "", "", ""
+G_OPEN, G_SHUFFLE, G_CLEAR = "", "", ""
+
+
+def mono_family():
+    families = QFontDatabase.families()
+    return next((f for f in ("Cascadia Mono", "Cascadia Code", "JetBrains Mono", "Consolas") if f in families), "Courier New")
+
+
+def mono_font(pt=9.5):
+    f = QFont(mono_family())
+    f.setPointSizeF(pt)
+    f.setStyleHint(QFont.StyleHint.Monospace)
+    return f
+
+
+def repolish(widget):
+    widget.style().unpolish(widget)
+    widget.style().polish(widget)
+
+
 class LogBus(QObject):
     """Przekazuje wpisy logu z wątków serwera do wątku GUI (połączenie kolejkowane)."""
     entry = pyqtSignal(object)
@@ -858,66 +1122,64 @@ class LogBus(QObject):
         self.entry.emit((datetime.now(), kind, channel, bytes(data), text))
 
 
-class LogWindow(QWidget):
-    """Okno pokazujące dokładną transmisję (surowe ramki HEX + dekodowanie)."""
-    COLORS = {"RX": "#0050B4", "TX": "#007A00", "INFO": "#606060", "ERROR": "#C00000"}
+class LogPanel(QWidget):
+    """Panel logu transmisji (surowe ramki HEX + dekodowanie), zadokowany pod tabelą rejestrów."""
+    COLORS = {"RX": C_BLUE, "TX": C_GREEN, "INFO": C_MUTED, "ERROR": STATUS_RED}
 
     def __init__(self, parent=None):
-        super().__init__(parent, Qt.WindowType.Window)
-        self.setWindowTitle("pymss - Transmission Log")
-        self.resize(1100, 500)
+        super().__init__(parent)
         self.entry_count = 0
         self.dropped_count = 0
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
 
-        options_layout = QHBoxLayout()
-        self.show_rx_cb = QCheckBox("RX")
-        self.show_tx_cb = QCheckBox("TX")
-        self.show_info_cb = QCheckBox("Info")
-        self.show_errors_cb = QCheckBox("Errors")
-        self.decode_cb = QCheckBox("Decode frames")
-        self.autoscroll_cb = QCheckBox("Auto-scroll")
-        self.pause_cb = QCheckBox("Pause")
-        for cb in (self.show_rx_cb, self.show_tx_cb, self.show_info_cb, self.show_errors_cb,
-                   self.decode_cb, self.autoscroll_cb):
-            cb.setChecked(True)
-        for cb in (self.show_rx_cb, self.show_tx_cb, self.show_info_cb, self.show_errors_cb):
-            options_layout.addWidget(cb)
-        options_layout.addSpacing(20)
-        options_layout.addWidget(self.decode_cb)
-        options_layout.addWidget(self.autoscroll_cb)
-        options_layout.addWidget(self.pause_cb)
-        options_layout.addSpacing(20)
-        options_layout.addWidget(QLabel("Max lines:"))
+        bar = QFrame(objectName="panelbar")
+        bl = QHBoxLayout(bar)
+        bl.setContentsMargins(14, 6, 14, 6)
+        bl.setSpacing(6)
+        bl.addWidget(QLabel("TRANSMISSION LOG", objectName="sectionTitle"))
+        bl.addSpacing(10)
+        self.show_rx_cb = self._pill("RX", self.COLORS["RX"], "Requests received from the master")
+        self.show_tx_cb = self._pill("TX", self.COLORS["TX"], "Responses sent by pymss")
+        self.show_info_cb = self._pill("Info", self.COLORS["INFO"], "Server and client events")
+        self.show_errors_cb = self._pill("Errors", self.COLORS["ERROR"], "CRC errors, discarded frames, port errors")
+        for b in (self.show_rx_cb, self.show_tx_cb, self.show_info_cb, self.show_errors_cb):
+            bl.addWidget(b)
+        bl.addSpacing(10)
+        self.decode_cb = QPushButton("Decode", checkable=True, checked=True, toolTip="Decode frames (function, address, values)")
+        bl.addWidget(self.decode_cb)
+        self.autoscroll_cb = QPushButton("Follow", checkable=True, checked=True, icon=icon(G_DOWN),
+                                         toolTip="Scroll to the newest entries automatically")
+        bl.addWidget(self.autoscroll_cb)
+        self.pause_cb = QPushButton("Pause", checkable=True, icon=icon(G_PAUSE), toolTip="Stop adding new entries")
+        bl.addWidget(self.pause_cb)
+        bl.addStretch(1)
+        self.info_label = QLabel(objectName="hint")
+        bl.addWidget(self.info_label)
+        bl.addSpacing(6)
+        bl.addWidget(QLabel("Max lines", objectName="fieldLabel"))
         self.max_lines_sb = QSpinBox()
         self.max_lines_sb.setRange(100, 1000000)
         self.max_lines_sb.setSingleStep(1000)
         self.max_lines_sb.setValue(20000)
         self.max_lines_sb.valueChanged.connect(lambda v: self.text.setMaximumBlockCount(v))
-        options_layout.addWidget(self.max_lines_sb)
-        options_layout.addStretch()
-        self.clear_btn = QPushButton("Clear")
+        bl.addWidget(self.max_lines_sb)
+        self.clear_btn = QPushButton("Clear", icon=icon(G_DELETE))
         self.clear_btn.clicked.connect(self.clear)
-        options_layout.addWidget(self.clear_btn)
-        self.save_btn = QPushButton("Save...")
+        bl.addWidget(self.clear_btn)
+        self.save_btn = QPushButton("Save", icon=icon(G_SAVE), toolTip="Save the log to a text file")
         self.save_btn.clicked.connect(self.save)
-        options_layout.addWidget(self.save_btn)
-        layout.addLayout(options_layout)
+        bl.addWidget(self.save_btn)
+        layout.addWidget(bar)
 
-        self.text = QPlainTextEdit()
-        self.text.setReadOnly(True)
+        self.text = QPlainTextEdit(readOnly=True)
         self.text.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.text.setMaximumBlockCount(self.max_lines_sb.value())
-        font = QFont("Consolas")
-        font.setStyleHint(QFont.StyleHint.Monospace)
-        font.setPointSize(9)
-        self.text.setFont(font)
+        self.text.setFont(mono_font(9))
+        self.text.setPlaceholderText("Frames received and sent by pymss appear here")
         layout.addWidget(self.text)
-
-        self.info_label = QLabel()
-        self.info_label.setStyleSheet(f"background-color: {ACCENT_DARK}; color: white; padding: 3px 6px;")
-        layout.addWidget(self.info_label)
         self.update_info()
 
         self.formats = {}
@@ -925,11 +1187,21 @@ class LogWindow(QWidget):
             fmt = QTextCharFormat()
             fmt.setForeground(QColor(color))
             self.formats[kind] = fmt
+        self.decode_format = QTextCharFormat()
+        self.decode_format.setForeground(QColor(C_MUTED))
+        self.time_format = QTextCharFormat()
+        self.time_format.setForeground(QColor(C_DIM))
+
+    @staticmethod
+    def _pill(text, color, tooltip):
+        b = QPushButton(text, checkable=True, checked=True, toolTip=tooltip)
+        b.setStyleSheet(pill_style(color))
+        return b
 
     def update_info(self):
-        text = f"Entries: {self.entry_count}"
+        text = f"{self.entry_count:,} entries".replace(",", " ")
         if self.dropped_count:
-            text += f" | Skipped while paused: {self.dropped_count}"
+            text += f"  ·  {self.dropped_count} skipped while paused"
         self.info_label.setText(text)
 
     def add_entry(self, entry):
@@ -943,19 +1215,20 @@ class LogWindow(QWidget):
         if not visible:
             return
 
-        line = f"{timestamp:%H:%M:%S}.{timestamp.microsecond // 1000:03d}  {kind:<5} [{channel}]"
-        if data:
-            line += f"  ({len(data):>3} B)  {to_hex(data)}"
-            if self.decode_cb.isChecked() and text:
-                line += f"\n{'':<20}-> {text}" # dekodowanie w osobnej, wciętej linii
-        else:
-            line += f"  {text}"
-
         cursor = QTextCursor(self.text.document())
         cursor.movePosition(QTextCursor.MoveOperation.End)
         if not self.text.document().isEmpty():
             cursor.insertBlock()
-        cursor.insertText(line, self.formats[kind])
+        cursor.insertText(f"{timestamp:%H:%M:%S}.{timestamp.microsecond // 1000:03d}  ", self.time_format)
+        line = f"{kind:<5} [{channel}]"
+        if data:
+            line += f"  ({len(data):>3} B)  {to_hex(data)}"
+            cursor.insertText(line, self.formats[kind])
+            if self.decode_cb.isChecked() and text:
+                cursor.insertBlock()
+                cursor.insertText(f"{'':<20}-> {text}", self.decode_format) # dekodowanie w osobnej, wciętej linii
+        else:
+            cursor.insertText(f"{line}  {text}", self.formats[kind])
         if self.autoscroll_cb.isChecked():
             bar = self.text.verticalScrollBar()
             bar.setValue(bar.maximum())
@@ -1149,64 +1422,95 @@ class RegisterDefDialog(QDialog):
         self.accept()
 
 
-# --- Akcent kolorystyczny (odróżnia pymss od pymms przy pracy obok siebie) ---
+class RandomValueDialog(QDialog):
+    """Konfiguracja generatora losowych wartości dla wybranych rejestrów (wspólna dla całego zaznaczenia)."""
+    def __init__(self, defs, parent=None):
+        super().__init__(parent)
+        self.defs = defs
+        self.configs = None # wynik: {RegisterDef: RandomConfig}
+        self.setWindowTitle("Random Values")
+        self.setModal(True)
+        self.has_numbers = any(d.dtype != "BOOL" for d in defs)
+        self.has_floats = any(d.dtype.startswith("FLOAT") for d in defs)
 
-#ACCENT_DARK = "#3B5068"   # stonowany granat - nagłówki tabel, pasek statusu
-ACCENT_DARK = "#2646CC"   # stonowany granat - nagłówki tabel, pasek statusu
-ACCENT = "#1E6FD0"        # niebieski - zaznaczenie, ramki, tytuły sekcji
-STATUS_COLORS = {"red": "#FF8A80", "green": "#8EE08E", "orange": "#FFC266"} # czytelne na granatowym pasku
+        layout = QVBoxLayout(self)
+        layout.setSpacing(8)
+        types = sorted({d.dtype for d in defs})
+        what = f"Slave {defs[0].slave_id} {TABLES[defs[0].table]} {defs[0].address} ({defs[0].dtype})" if len(defs) == 1 \
+            else f"{len(defs)} registers ({', '.join(types)})"
+        layout.addWidget(QLabel(what))
+        has_bits = any(d.dtype == "BOOL" for d in defs)
+        text = "The value is replaced with a random number from the range [min, max] at the given interval."             if self.has_numbers else "The bit gets a random True/False value at the given interval."
+        if self.has_numbers and has_bits:
+            text += " Bit registers (BOOL) get a random True/False."
+        hint = QLabel(text, objectName="hint")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
 
-ACCENT_STYLESHEET = f"""
-QGroupBox {{
-    border: 1px solid {ACCENT};
-    border-radius: 4px;
-    margin-top: 10px;
-    padding-top: 6px;
-}}
-QGroupBox::title {{
-    subcontrol-origin: margin;
-    subcontrol-position: top left;
-    left: 8px;
-    padding: 0 4px;
-    color: {ACCENT};
-    font-weight: bold;
-}}
-QHeaderView::section {{
-    background-color: {ACCENT_DARK};
-    color: white;
-    font-weight: bold;
-    padding: 4px;
-    border: none;
-    border-right: 1px solid #546A84;
-}}
-QTableWidget {{
-    gridline-color: #D0D7E0;
-    selection-background-color: {ACCENT};
-    selection-color: white;
-}}
-QStatusBar {{
-    background-color: {ACCENT_DARK};
-    color: white;
-}}
-QStatusBar QLabel {{
-    color: white;
-}}
-"""
+        form = QFormLayout()
+        cfg = next((d.random for d in defs if d.random), None)
+        default_min, default_max = (cfg.minimum, cfg.maximum) if cfg else (0, 100)
+        fmt = lambda v: f"{v:g}" if isinstance(v, float) else str(v)
+        self.min_le = QLineEdit(fmt(default_min))
+        self.max_le = QLineEdit(fmt(default_max))
+        if self.has_numbers:
+            form.addRow("Minimum:", self.min_le)
+            form.addRow("Maximum:", self.max_le)
+        self.decimals_sb = QSpinBox()
+        self.decimals_sb.setRange(0, 6)
+        self.decimals_sb.setValue(cfg.decimals if cfg else 2)
+        self.decimals_sb.setToolTip("Rounding of FLOAT32 / FLOAT64 values")
+        if self.has_floats:
+            form.addRow("Decimals (float):", self.decimals_sb)
+        self.interval_sb = QSpinBox()
+        self.interval_sb.setRange(RANDOM_MIN_INTERVAL_MS, 3_600_000)
+        self.interval_sb.setSingleStep(100)
+        self.interval_sb.setSuffix(" ms")
+        self.interval_sb.setValue(cfg.interval_ms if cfg else 1000)
+        form.addRow("Change every:", self.interval_sb)
+        layout.addLayout(form)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept_values)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.setMinimumWidth(380)
+
+    def accept_values(self):
+        configs = {}
+        try:
+            for d in self.defs:
+                if d.dtype == "BOOL":
+                    configs[d] = RandomConfig(False, True, self.interval_sb.value())
+                    continue
+                minimum = parse_value(d.dtype, self.min_le.text())
+                maximum = parse_value(d.dtype, self.max_le.text())
+                if minimum > maximum:
+                    raise ValueError("Minimum must not be greater than maximum")
+                for v in (minimum, maximum):
+                    value_to_registers(d.dtype, d.order, v) # sprawdzenie zakresu typu
+                configs[d] = RandomConfig(minimum, maximum, self.interval_sb.value(), self.decimals_sb.value())
+        except ValueError as e:
+            QMessageBox.warning(self, "Random Values", f"{e}\n\n({d.dtype}, address {d.address})")
+            return
+        self.configs = configs
+        self.accept()
 
 
 class ModbusSlaveApp(QMainWindow):
     # Wersja aplikacji, która będzie inkrementowana
-    __version__ = "1.04"
+    __version__ = "1.05"
 
     # Kolumny tabeli rejestrów
-    COL_SLAVE, COL_TABLE, COL_ADDR, COL_ADDR_HEX, COL_TYPE, COL_ORDER, COL_RAW, COL_VALUE, COL_DESC = range(9)
+    COL_SLAVE, COL_TABLE, COL_ADDR, COL_ADDR_HEX, COL_TYPE, COL_ORDER, COL_RAW, COL_VALUE, COL_RANDOM, COL_DESC = range(10)
     HIGHLIGHT_SECONDS = 1.5 # Jak długo podświetlać rejestry zapisane przez mastera
+    BAUD_RATES = ["1200", "2400", "4800", "9600", "19200", "38400", "57600", "115200"]
 
     def __init__(self):
         super().__init__()
-        QApplication.instance().setStyleSheet(ACCENT_STYLESHEET) # obejmuje też okno logów i dialogi
+        apply_theme(QApplication.instance())
         self.setWindowTitle(f"pymss (Python Modbus Slave Simulator) v{self.__version__}")
-        self.setGeometry(100, 100, 1050, 700) # x, y, width, height
+        self.resize(1280, 780)
 
         icon_path = resource_path("icon.png")
         if os.path.exists(icon_path):
@@ -1217,236 +1521,321 @@ class ModbusSlaveApp(QMainWindow):
         self.connection_type = "RTU" # Default connection type
         self.visible_defs = [] # Definicje widoczne w tabeli (indeks = wiersz)
         self.highlighted_rows = set()
+        self.random_due = {} # RegisterDef -> czas (monotonic) następnej losowej zmiany
 
         self.log_bus = LogBus()
-        self.log_window = LogWindow(self)
-        self.log_bus.entry.connect(self.log_window.add_entry)
-
         self.init_ui()
+        self.log_bus.entry.connect(self.log_window.add_entry)
+        self.update_server_buttons()
 
         # Odświeżanie wartości zmienionych przez mastera i statystyk
         self.refresh_timer = QTimer(self)
         self.refresh_timer.timeout.connect(self.on_refresh_timer)
         self.refresh_timer.start(250)
+        # Generator losowych wartości
+        self.random_timer = QTimer(self)
+        self.random_timer.timeout.connect(self.on_random_timer)
+        self.random_timer.start(50)
+
+    @staticmethod
+    def _field(text):
+        return QLabel(text, objectName="fieldLabel")
+
+    @staticmethod
+    def _spin(minimum, maximum, value, suffix="", width=None):
+        sb = QSpinBox()
+        sb.setRange(minimum, maximum)
+        sb.setValue(value)
+        if suffix:
+            sb.setSuffix(suffix)
+        if width:
+            sb.setMinimumWidth(width)
+        return sb
 
     def init_ui(self):
         """Initializes the user interface."""
-        central_widget = QWidget()
-        self.setCentralWidget(central_widget)
-        main_layout = QVBoxLayout()
-        central_widget.setLayout(main_layout)
+        central = QWidget(objectName="central")
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
 
-        # --- Connection Configuration Section ---
-        connection_group = QGroupBox("Connection Configuration")
-        connection_layout = QHBoxLayout()
-        connection_group.setLayout(connection_layout)
+        # --- Pasek połączenia ---
+        top = QFrame(objectName="topbar")
+        tl = QHBoxLayout(top)
+        tl.setContentsMargins(14, 10, 14, 10)
+        tl.setSpacing(8)
+        logo = QLabel()
+        logo.setPixmap(QIcon(resource_path("icon.png")).pixmap(26, 26))
+        tl.addWidget(logo)
+        title_box = QVBoxLayout()
+        title_box.setSpacing(0)
+        title_box.addWidget(QLabel("pymss", objectName="appTitle"))
+        title_box.addWidget(QLabel("Modbus Slave", objectName="appSubtitle"))
+        tl.addLayout(title_box)
+        tl.addSpacing(16)
 
-        connection_layout.addWidget(QLabel("Type:"))
-        self.connection_type_cb = QComboBox()
-        self.connection_type_cb.addItems(["RTU (Serial)", "TCP/IP"])
-        self.connection_type_cb.currentIndexChanged.connect(self.on_connection_type_changed)
-        connection_layout.addWidget(self.connection_type_cb)
+        self.rtu_btn = QPushButton("RTU", objectName="segmentLeft", checkable=True, checked=True,
+                                   toolTip="Modbus RTU over a serial port")
+        self.tcp_btn = QPushButton("TCP", objectName="segmentRight", checkable=True, toolTip="Modbus TCP/IP server")
+        self.type_group = QButtonGroup(self)
+        self.type_group.setExclusive(True)
+        self.type_group.addButton(self.rtu_btn, 0)
+        self.type_group.addButton(self.tcp_btn, 1)
+        self.type_group.idClicked.connect(self.on_connection_type_changed)
+        seg = QHBoxLayout()
+        seg.setSpacing(0)
+        seg.addWidget(self.rtu_btn)
+        seg.addWidget(self.tcp_btn)
+        tl.addLayout(seg)
+        tl.addSpacing(6)
 
         # RTU Parameters
         self.rtu_params_widget = QWidget()
-        self.rtu_params_layout = QHBoxLayout(self.rtu_params_widget)
-        self.rtu_params_layout.setContentsMargins(0, 0, 0, 0)
-        self.rtu_params_layout.addWidget(QLabel("COM Port:"))
-        self.com_port_cb = QComboBox()
-        self.com_port_cb.setMinimumWidth(80)
-        self.rtu_params_layout.addWidget(self.com_port_cb)
-        self.refresh_ports_btn = QPushButton("↻")
-        self.refresh_ports_btn.setToolTip("Refresh COM port list")
-        self.refresh_ports_btn.setFixedWidth(28)
+        rl = QHBoxLayout(self.rtu_params_widget)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.setSpacing(6)
+        self.com_port_cb = QComboBox(minimumWidth=220, toolTip="Serial port")
+        rl.addWidget(self.com_port_cb)
+        self.refresh_ports_btn = QToolButton(icon=icon(G_REFRESH), toolTip="Refresh COM port list")
         self.refresh_ports_btn.clicked.connect(self.populate_com_ports)
-        self.rtu_params_layout.addWidget(self.refresh_ports_btn)
-        self.populate_com_ports()
-        self.rtu_params_layout.addWidget(QLabel("Baud Rate:"))
-        self.baud_rate_cb = QComboBox()
-        self.baud_rate_cb.addItems(["1200", "2400", "4800", "9600", "19200", "38400", "57600", "115200"])
+        rl.addWidget(self.refresh_ports_btn)
+        self.baud_rate_cb = QComboBox(editable=True, minimumWidth=90, toolTip="Baud rate [bps]")
+        self.baud_rate_cb.addItems(self.BAUD_RATES)
         self.baud_rate_cb.setCurrentText("9600")
-        self.rtu_params_layout.addWidget(self.baud_rate_cb)
-        self.rtu_params_layout.addWidget(QLabel("Parity:"))
-        self.parity_cb = QComboBox()
-        self.parity_cb.addItems(["N", "E", "O"]) # None, Even, Odd
-        self.rtu_params_layout.addWidget(self.parity_cb)
-        self.rtu_params_layout.addWidget(QLabel("Data Bits:"))
-        self.data_bits_cb = QComboBox()
+        rl.addWidget(self.baud_rate_cb)
+        self.data_bits_cb = QComboBox(toolTip="Data bits")
         self.data_bits_cb.addItems(["7", "8"])
         self.data_bits_cb.setCurrentText("8")
-        self.rtu_params_layout.addWidget(self.data_bits_cb)
-        self.rtu_params_layout.addWidget(QLabel("Stop Bits:"))
-        self.stop_bits_cb = QComboBox()
+        rl.addWidget(self.data_bits_cb)
+        self.parity_cb = QComboBox(toolTip="Parity: N - none, E - even, O - odd")
+        self.parity_cb.addItems(["N", "E", "O"])
+        rl.addWidget(self.parity_cb)
+        self.stop_bits_cb = QComboBox(toolTip="Stop bits")
         self.stop_bits_cb.addItems(["1", "2"])
-        self.rtu_params_layout.addWidget(self.stop_bits_cb)
+        rl.addWidget(self.stop_bits_cb)
+        tl.addWidget(self.rtu_params_widget)
+        self.populate_com_ports()
 
         # TCP Parameters
         self.tcp_params_widget = QWidget()
-        self.tcp_params_layout = QHBoxLayout(self.tcp_params_widget)
-        self.tcp_params_layout.setContentsMargins(0, 0, 0, 0)
-        self.tcp_params_layout.addWidget(QLabel("Listen IP:"))
-        self.ip_address_le = QLineEdit("0.0.0.0")
-        self.ip_address_le.setToolTip("0.0.0.0 - all network interfaces, 127.0.0.1 - local only")
-        self.tcp_params_layout.addWidget(self.ip_address_le)
-        self.tcp_params_layout.addWidget(QLabel("Port:"))
-        self.port_le = QLineEdit("502")
-        self.port_le.setMaximumWidth(70)
-        self.tcp_params_layout.addWidget(self.port_le)
+        cl = QHBoxLayout(self.tcp_params_widget)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.setSpacing(6)
+        cl.addWidget(self._field("Listen on"))
+        self.ip_address_le = QLineEdit("0.0.0.0", minimumWidth=130,
+                                       toolTip="0.0.0.0 - all network interfaces, 127.0.0.1 - local only")
+        cl.addWidget(self.ip_address_le)
+        cl.addWidget(self._field(":"))
+        self.port_le = QLineEdit("502", maximumWidth=64, toolTip="TCP port")
+        cl.addWidget(self.port_le)
+        tl.addWidget(self.tcp_params_widget)
+        self.tcp_params_widget.hide()
 
-        connection_layout.addWidget(self.rtu_params_widget)
-        connection_layout.addWidget(self.tcp_params_widget)
-        self.tcp_params_widget.hide() # Hide TCP at start
-        connection_layout.addStretch()
+        tl.addSpacing(6)
+        self.start_btn = QPushButton("Start", objectName="primary", icon=icon(G_PLAY, ACCENT_INK),
+                                     toolTip="Start / stop the slave server")
+        self.start_btn.clicked.connect(self.toggle_server)
+        tl.addWidget(self.start_btn)
 
-        self.start_btn = QPushButton("Start Server")
-        self.start_btn.clicked.connect(self.start_server)
-        connection_layout.addWidget(self.start_btn)
-        self.stop_btn = QPushButton("Stop Server")
-        self.stop_btn.clicked.connect(self.stop_server)
-        self.stop_btn.setEnabled(False)
-        connection_layout.addWidget(self.stop_btn)
+        tl.addStretch(1)
+        self.state_dot = QLabel("●", objectName="statusDot")
+        self.state_label = QLabel("Stopped")
+        tl.addWidget(self.state_dot)
+        tl.addWidget(self.state_label)
+        root.addWidget(top)
 
-        main_layout.addWidget(connection_group)
+        # --- Pasek narzędzi mapy rejestrów ---
+        bar = QFrame(objectName="toolbar")
+        bl = QHBoxLayout(bar)
+        bl.setContentsMargins(14, 8, 14, 8)
+        bl.setSpacing(6)
+        self.add_btn = QPushButton("Add", objectName="primary", icon=icon(G_ADD, ACCENT_INK), toolTip="Add registers")
+        self.add_btn.clicked.connect(self.add_registers)
+        bl.addWidget(self.add_btn)
+        self.edit_btn = QPushButton("Edit", icon=icon(G_EDIT), toolTip="Edit the selected register definition")
+        self.edit_btn.clicked.connect(self.edit_selected)
+        bl.addWidget(self.edit_btn)
+        self.remove_btn = QPushButton("Remove", icon=icon(G_DELETE), toolTip="Remove the selected registers (Del)")
+        self.remove_btn.clicked.connect(self.remove_selected)
+        bl.addWidget(self.remove_btn)
+        self.clear_btn = QPushButton("Clear all", icon=icon(G_CLEAR), toolTip="Remove all register definitions")
+        self.clear_btn.clicked.connect(self.clear_all)
+        bl.addWidget(self.clear_btn)
+        bl.addSpacing(10)
+        self.random_btn = QPushButton("Random", icon=icon(G_SHUFFLE),
+                                      toolTip="Random values for the selected registers (range and interval)")
+        self.random_btn.clicked.connect(lambda: self.configure_random())
+        bl.addWidget(self.random_btn)
+        bl.addSpacing(10)
+        self.import_btn = QPushButton("Import", icon=icon(G_OPEN), toolTip="Import the register map from a CSV file")
+        self.import_btn.clicked.connect(self.import_csv)
+        bl.addWidget(self.import_btn)
+        self.export_btn = QPushButton("Export", icon=icon(G_SAVE), toolTip="Export the register map to a CSV file")
+        self.export_btn.clicked.connect(self.export_csv)
+        bl.addWidget(self.export_btn)
+        bl.addStretch(1)
+        bl.addWidget(self._field("Slave"))
+        self.slave_filter_cb = QComboBox(minimumWidth=70)
+        self.slave_filter_cb.addItem("All", None)
+        self.slave_filter_cb.currentIndexChanged.connect(self.rebuild_table)
+        bl.addWidget(self.slave_filter_cb)
+        bl.addWidget(self._field("Show"))
+        self.filter_cb = QComboBox(minimumWidth=170)
+        self.filter_cb.addItem("All", None)
+        for code, label in TABLES.items():
+            self.filter_cb.addItem(label, code)
+        self.filter_cb.currentIndexChanged.connect(self.rebuild_table)
+        bl.addWidget(self.filter_cb)
+        bl.addSpacing(10)
+        self.show_log_btn = QPushButton("Log", checkable=True, checked=True, icon=icon(G_LIST),
+                                        toolTip="Show / hide the transmission log")
+        self.show_log_btn.toggled.connect(self.on_log_toggled)
+        bl.addWidget(self.show_log_btn)
+        root.addWidget(bar)
 
-        # --- Slave Settings Section ---
-        slave_group = QGroupBox("Slave Settings")
-        slave_layout = QHBoxLayout()
-        slave_group.setLayout(slave_layout)
+        # --- Ciało: panel boczny | rejestry + log ---
+        self.hsplit = QSplitter(Qt.Orientation.Horizontal, childrenCollapsible=False)
+        root.addWidget(self.hsplit, 1)
 
-        slave_layout.addWidget(QLabel("Default Slave ID:"))
-        self.slave_id_sb = QSpinBox()
-        self.slave_id_sb.setRange(1, 247) # Modbus slave ID range
-        self.slave_id_sb.setValue(1)
+        side = QFrame(objectName="sidebar")
+        side.setMinimumWidth(230)
+        sl = QVBoxLayout(side)
+        sl.setContentsMargins(14, 14, 14, 12)
+        sl.setSpacing(6)
+        sl.addWidget(QLabel("SLAVE SETTINGS", objectName="sectionTitle"))
+        sl.addWidget(self._field("Default Slave ID"))
+        self.slave_id_sb = self._spin(1, 247, 1)
         self.slave_id_sb.setToolTip("Slave ID used for new registers and CSV rows without slave_id.\n"
                                     "This device always responds, even without defined registers.\n"
                                     "Other devices are created by assigning registers to other Slave IDs.")
         self.slave_id_sb.valueChanged.connect(self.apply_slave_settings)
-        slave_layout.addWidget(self.slave_id_sb)
-
-        self.respond_all_cb = QCheckBox("Respond to any Unit ID")
-        self.respond_all_cb.setToolTip("Requests to Unit IDs without a simulated device are served by the default slave")
-        self.respond_all_cb.toggled.connect(self.apply_slave_settings)
-        slave_layout.addWidget(self.respond_all_cb)
-
-        slave_layout.addWidget(QLabel("Response Delay (ms):"))
-        self.delay_sb = QSpinBox()
-        self.delay_sb.setRange(0, 30000)
-        self.delay_sb.setValue(0)
+        sl.addWidget(self.slave_id_sb)
+        sl.addWidget(self._field("Response delay"))
+        self.delay_sb = self._spin(0, 30000, 0, " ms")
         self.delay_sb.valueChanged.connect(self.apply_slave_settings)
-        slave_layout.addWidget(self.delay_sb)
-
-        slave_layout.addWidget(QLabel("Undefined Registers:"))
+        sl.addWidget(self.delay_sb)
+        sl.addWidget(self._field("Undefined registers"))
         self.undefined_mode_cb = QComboBox()
         for code, label in UNDEFINED_MODES.items():
             self.undefined_mode_cb.addItem(label, code)
         self.undefined_mode_cb.setToolTip("Response to requests that refer to registers not defined in the Register Map")
         self.undefined_mode_cb.currentIndexChanged.connect(self.apply_slave_settings)
-        slave_layout.addWidget(self.undefined_mode_cb)
-        slave_layout.addStretch()
+        sl.addWidget(self.undefined_mode_cb)
+        self.respond_all_cb = QCheckBox("Respond to any Unit ID")
+        self.respond_all_cb.setToolTip("Requests to Unit IDs without a simulated device are served by the default slave")
+        self.respond_all_cb.toggled.connect(self.apply_slave_settings)
+        sl.addWidget(self.respond_all_cb)
+        sl.addSpacing(14)
 
-        self.show_log_btn = QPushButton("Transmission Log")
-        self.show_log_btn.clicked.connect(self.show_log_window)
-        slave_layout.addWidget(self.show_log_btn)
+        sl.addWidget(QLabel("RANDOM VALUES", objectName="sectionTitle"))
+        self.random_run_cb = QCheckBox("Generate random values", checked=True)
+        self.random_run_cb.setToolTip("Run / pause all random value generators")
+        sl.addWidget(self.random_run_cb)
+        self.random_info_label = QLabel(objectName="hint")
+        self.random_info_label.setWordWrap(True)
+        sl.addWidget(self.random_info_label)
+        sl.addSpacing(14)
 
-        main_layout.addWidget(slave_group)
+        sl.addWidget(QLabel("STATISTICS", objectName="sectionTitle"))
+        grid = QGridLayout()
+        grid.setSpacing(6)
+        self.stat_cards = {}
+        for i, (key, label) in enumerate((("requests", "Requests"), ("responses", "Responses"), ("exceptions", "Exceptions"),
+                                          ("errors", "Errors"), ("ignored", "Ignored"), ("clients", "TCP clients"))):
+            card = QFrame(objectName="card")
+            cv = QVBoxLayout(card)
+            cv.setContentsMargins(10, 6, 10, 6)
+            cv.setSpacing(0)
+            value = QLabel("–", objectName="cardValue")
+            cv.addWidget(value)
+            cv.addWidget(QLabel(label, objectName="cardLabel"))
+            grid.addWidget(card, i // 2, i % 2)
+            self.stat_cards[key] = value
+        sl.addLayout(grid)
+        sl.addStretch(1)
+        hint = QLabel("Double-click a value to change it, other columns to edit the definition. "
+                      "Right-click for more options.", objectName="hint")
+        hint.setWordWrap(True)
+        sl.addWidget(hint)
+        self.hsplit.addWidget(side)
 
-        # --- Register Map Section ---
-        registers_group = QGroupBox("Register Map")
-        registers_layout = QVBoxLayout()
-        registers_group.setLayout(registers_layout)
-
-        buttons_layout = QHBoxLayout()
-        self.add_btn = QPushButton("Add...")
-        self.add_btn.clicked.connect(self.add_registers)
-        buttons_layout.addWidget(self.add_btn)
-        self.edit_btn = QPushButton("Edit...")
-        self.edit_btn.clicked.connect(self.edit_selected)
-        buttons_layout.addWidget(self.edit_btn)
-        self.remove_btn = QPushButton("Remove")
-        self.remove_btn.clicked.connect(self.remove_selected)
-        buttons_layout.addWidget(self.remove_btn)
-        self.clear_btn = QPushButton("Clear All")
-        self.clear_btn.clicked.connect(self.clear_all)
-        buttons_layout.addWidget(self.clear_btn)
-        buttons_layout.addSpacing(20)
-        self.import_btn = QPushButton("Import CSV...")
-        self.import_btn.clicked.connect(self.import_csv)
-        buttons_layout.addWidget(self.import_btn)
-        self.export_btn = QPushButton("Export CSV...")
-        self.export_btn.clicked.connect(self.export_csv)
-        buttons_layout.addWidget(self.export_btn)
-        buttons_layout.addStretch()
-        buttons_layout.addWidget(QLabel("Slave:"))
-        self.slave_filter_cb = QComboBox()
-        self.slave_filter_cb.setMinimumWidth(60)
-        self.slave_filter_cb.addItem("All", None)
-        self.slave_filter_cb.currentIndexChanged.connect(self.rebuild_table)
-        buttons_layout.addWidget(self.slave_filter_cb)
-        buttons_layout.addWidget(QLabel("Show:"))
-        self.filter_cb = QComboBox()
-        self.filter_cb.addItem("All", None)
-        for code, label in TABLES.items():
-            self.filter_cb.addItem(label, code)
-        self.filter_cb.currentIndexChanged.connect(self.rebuild_table)
-        buttons_layout.addWidget(self.filter_cb)
-        registers_layout.addLayout(buttons_layout)
-
+        self.vsplit = QSplitter(Qt.Orientation.Vertical, childrenCollapsible=False)
         self.registers_table = QTableWidget()
-        self.registers_table.setColumnCount(9)
+        self.registers_table.setColumnCount(10)
         self.registers_table.setHorizontalHeaderLabels([
-            "Slave ID", "Table", "Address", "Address (HEX)", "Data Type", "Byte Order", "Raw Value (HEX/Bool)", "Value", "Description"
+            "SLAVE", "TABLE", "ADDRESS", "ADDRESS (HEX)", "TYPE", "ORDER", "RAW VALUE", "VALUE", "RANDOM", "DESCRIPTION"
         ])
         self.registers_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.registers_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.registers_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.registers_table.verticalHeader().setVisible(False)
+        self.registers_table.setAlternatingRowColors(True)
+        self.registers_table.setShowGrid(False)
+        self.registers_table.setFont(mono_font())
         self.registers_table.cellDoubleClicked.connect(self.on_table_double_click)
-        for col, width in enumerate([60, 155, 60, 95, 75, 80, 175, 140]):
+        self.registers_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.registers_table.customContextMenuRequested.connect(self.table_context_menu)
+        vh = self.registers_table.verticalHeader()
+        vh.setVisible(False)
+        vh.setDefaultSectionSize(24)
+        hh = self.registers_table.horizontalHeader()
+        hh.setHighlightSections(False)
+        hh.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        hh.setStretchLastSection(True)
+        for col, width in enumerate([55, 175, 70, 100, 75, 60, 150, 130, 170]):
             self.registers_table.setColumnWidth(col, width)
-        self.registers_table.horizontalHeader().setStretchLastSection(True) # Last column stretches
-        registers_layout.addWidget(self.registers_table)
+        self.vsplit.addWidget(self.registers_table)
 
         delete_shortcut = QShortcut(QKeySequence(QKeySequence.StandardKey.Delete), self.registers_table)
         delete_shortcut.activated.connect(self.remove_selected)
 
-        main_layout.addWidget(registers_group)
+        self.log_window = LogPanel(self) # Panel logu transmisji
+        self.vsplit.addWidget(self.log_window)
+        self.vsplit.setStretchFactor(0, 3)
+        self.vsplit.setStretchFactor(1, 2)
+        self.vsplit.setSizes([440, 240])
+        self.hsplit.addWidget(self.vsplit)
+        self.hsplit.setStretchFactor(1, 1)
+        self.hsplit.setSizes([240, 1040])
 
         # Status Bar
+        sb = self.statusBar()
+        sb.setSizeGripEnabled(False)
         self.status_message_label = QLabel("Ready")
-        self.statusBar().addWidget(self.status_message_label, 1)
+        sb.addWidget(self.status_message_label, 1)
         self.stats_label = QLabel("")
-        self.statusBar().addPermanentWidget(self.stats_label)
+        sb.addPermanentWidget(self.stats_label)
+        sb.addPermanentWidget(QLabel(f"v{self.__version__}"))
         self.update_status_bar_stats()
 
     # --- Konfiguracja połączenia ---
 
     def populate_com_ports(self):
-        """Populates the QComboBox with available COM ports."""
-        current = self.com_port_cb.currentText()
+        """Populates the port list (device name + description), keeping the current selection on refresh."""
+        current = self.com_port_cb.currentData()
         self.com_port_cb.clear()
-        ports = serial.tools.list_ports.comports()
+        ports = sorted(serial.tools.list_ports.comports(), key=lambda p: (len(p.device), p.device)) # COM3 przed COM12
+        for port in ports:
+            desc = port.description if port.description and port.description != "n/a" else ""
+            if desc.endswith(f"({port.device})"):
+                desc = desc[: -len(port.device) - 2].strip()
+            self.com_port_cb.addItem(f"{port.device}  ·  {desc}" if desc else port.device, port.device)
         if not ports:
-            self.com_port_cb.addItem("No COM Ports")
-            self.com_port_cb.setEnabled(False)
-            return
-        for port in sorted(ports, key=lambda p: p.device):
-            self.com_port_cb.addItem(port.device)
-            self.com_port_cb.setItemData(self.com_port_cb.count() - 1, port.description, Qt.ItemDataRole.ToolTipRole)
-        self.com_port_cb.setEnabled(True)
-        index = self.com_port_cb.findText(current)
+            self.com_port_cb.addItem("No COM ports", None)
+        index = self.com_port_cb.findData(current)
         if index >= 0:
             self.com_port_cb.setCurrentIndex(index)
 
     def on_connection_type_changed(self, index):
         """Toggles visibility of RTU/TCP parameters based on selected connection type."""
-        if index == 0: # RTU (Serial)
-            self.connection_type = "RTU"
-            self.rtu_params_widget.show()
-            self.tcp_params_widget.hide()
-        else: # TCP/IP
-            self.connection_type = "TCP"
-            self.rtu_params_widget.hide()
-            self.tcp_params_widget.show()
+        self.connection_type = "RTU" if index == 0 else "TCP"
+        self.rtu_btn.setChecked(index == 0)
+        self.tcp_btn.setChecked(index == 1)
+        self.rtu_params_widget.setVisible(index == 0)
+        self.tcp_params_widget.setVisible(index == 1)
+
+    def set_connection_type(self, connection_type):
+        self.on_connection_type_changed(0 if connection_type == "RTU" else 1)
 
     def set_status(self, text, color=""):
         self.status_message_label.setText(text)
@@ -1454,11 +1843,29 @@ class ModbusSlaveApp(QMainWindow):
 
     def update_server_buttons(self):
         running = self.server is not None
-        self.start_btn.setEnabled(not running)
-        self.stop_btn.setEnabled(running)
-        self.connection_type_cb.setEnabled(not running)
-        self.rtu_params_widget.setEnabled(not running)
-        self.tcp_params_widget.setEnabled(not running)
+        if running:
+            self.start_btn.setText("Stop")
+            self.start_btn.setObjectName("danger")
+            self.start_btn.setIcon(icon(G_STOP, "#ffb3b3"))
+            self.state_label.setText(f"Running · {self.server.describe()}")
+            self.state_dot.setStyleSheet(f"color: {C_GREEN};")
+            self.state_label.setStyleSheet(f"color: {C_TEXT};")
+        else:
+            self.start_btn.setText("Start")
+            self.start_btn.setObjectName("primary")
+            self.start_btn.setIcon(icon(G_PLAY, ACCENT_INK))
+            self.state_label.setText("Stopped")
+            self.state_dot.setStyleSheet(f"color: {C_DIM};")
+            self.state_label.setStyleSheet(f"color: {C_MUTED};")
+        repolish(self.start_btn)
+        for w in (self.rtu_btn, self.tcp_btn, self.rtu_params_widget, self.tcp_params_widget):
+            w.setEnabled(not running)
+
+    def toggle_server(self):
+        if self.server:
+            self.stop_server()
+        else:
+            self.start_server()
 
     def apply_slave_settings(self):
         """Ustawienia slave'a można zmieniać w trakcie pracy serwera."""
@@ -1479,8 +1886,8 @@ class ModbusSlaveApp(QMainWindow):
         )
         try:
             if self.connection_type == "RTU":
-                port = self.com_port_cb.currentText()
-                if not port or port == "No COM Ports":
+                port = self.com_port_cb.currentData()
+                if not port:
                     QMessageBox.warning(self, "Port Error", "No COM port selected.")
                     return
                 server = RtuSlaveServer(
@@ -1519,10 +1926,11 @@ class ModbusSlaveApp(QMainWindow):
             self.set_status("Server stopped.")
         self.update_server_buttons()
 
+    def on_log_toggled(self, visible):
+        self.log_window.setVisible(visible)
+
     def show_log_window(self):
-        self.log_window.show()
-        self.log_window.raise_()
-        self.log_window.activateWindow()
+        self.show_log_btn.setChecked(True)
 
     # --- Tabela rejestrów ---
 
@@ -1561,10 +1969,16 @@ class ModbusSlaveApp(QMainWindow):
                 d.order if d.count > 1 else "-",
                 "",
                 "",
+                describe_random(d, d.random) if d.random else "",
                 d.description,
             ]
             for col, text in enumerate(items):
-                self.registers_table.setItem(row, col, QTableWidgetItem(text))
+                item = QTableWidgetItem(text)
+                if col == self.COL_RANDOM:
+                    item.setForeground(QColor(ACCENT))
+                elif col in (self.COL_SLAVE, self.COL_TABLE, self.COL_ADDR_HEX, self.COL_ORDER, self.COL_DESC):
+                    item.setForeground(QColor(C_MUTED))
+                self.registers_table.setItem(row, col, item)
         self.refresh_values()
         self.update_status_bar_stats()
 
@@ -1582,7 +1996,7 @@ class ModbusSlaveApp(QMainWindow):
             if now - self.store.last_write_time(d) < self.HIGHLIGHT_SECONDS:
                 highlighted.add(row)
         for row in highlighted | self.highlighted_rows:
-            color = QColor(255, 236, 150) if row in highlighted else None
+            color = WRITE_HIGHLIGHT if row in highlighted else None
             for col in range(self.registers_table.columnCount()):
                 item = self.registers_table.item(row, col)
                 if item:
@@ -1597,14 +2011,22 @@ class ModbusSlaveApp(QMainWindow):
         self.update_status_bar_stats()
 
     def update_status_bar_stats(self):
-        text = f"Slave ID(s): {', '.join(map(str, self.store.device_ids()))} | Registers: {len(self.store.defs)}"
-        if self.server:
-            s = self.server.get_stats()
-            text += (f" | Requests: {s['requests']} | Responses: {s['responses']}"
-                     f" | Exceptions: {s['exceptions']} | Errors: {s['errors']} | Ignored: {s['ignored']}")
-            if isinstance(self.server, TcpSlaveServer):
-                text += f" | Clients: {s['clients']}"
-        self.stats_label.setText(text)
+        self.stats_label.setText(f"Slave ID(s): {', '.join(map(str, self.store.device_ids()))}  ·  "
+                                 f"Registers: {len(self.store.defs)}")
+        s = self.server.get_stats() if self.server else None
+        for key, label in self.stat_cards.items():
+            if s is None or (key == "clients" and not isinstance(self.server, TcpSlaveServer)):
+                label.setText("–")
+            else:
+                label.setText(str(s[key]))
+            bad = s is not None and key in ("errors", "exceptions") and s[key]
+            label.setStyleSheet(f"color: {STATUS_RED if key == 'errors' else STATUS_ORANGE};" if bad else "")
+        count = sum(1 for d in self.store.defs if d.random)
+        if not count:
+            self.random_info_label.setText("No registers with random values. Select registers and click Random.")
+        else:
+            state = "running" if self.random_run_cb.isChecked() else "paused"
+            self.random_info_label.setText(f"{count} register(s) with random values ({state}).")
 
     def selected_defs(self):
         rows = sorted({index.row() for index in self.registers_table.selectionModel().selectedRows()})
@@ -1651,7 +2073,8 @@ class ModbusSlaveApp(QMainWindow):
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         r = dialog.result_data
-        new = RegisterDef(r["table"], r["address"], r["dtype"], r["order"], r["description"], slave_id=r["slave_id"])
+        new = RegisterDef(r["table"], r["address"], r["dtype"], r["order"], r["description"], slave_id=r["slave_id"],
+                          random=d.random if r["dtype"] == d.dtype else None)
         try:
             self.store.replace_definition(d, new, r["value"])
         except ValueError as e:
@@ -1688,6 +2111,73 @@ class ModbusSlaveApp(QMainWindow):
         else:
             self.edit_definition(d)
 
+    def table_context_menu(self, pos):
+        row = self.registers_table.rowAt(pos.y())
+        if row >= 0 and row not in {i.row() for i in self.registers_table.selectionModel().selectedRows()}:
+            self.registers_table.selectRow(row)
+        selected = self.selected_defs()
+        menu = QMenu(self)
+        if len(selected) == 1:
+            d = selected[0]
+            menu.addAction(icon(G_EDIT), "Change value...", lambda: self.edit_value(d))
+            menu.addAction("Edit definition...", lambda: self.edit_definition(d))
+            menu.addSeparator()
+        random_action = menu.addAction(icon(G_SHUFFLE), "Random values...", lambda: self.configure_random(selected))
+        random_action.setEnabled(bool(selected))
+        with_random = [d for d in selected if d.random]
+        off_action = menu.addAction("Stop random values", lambda: self.disable_random(with_random))
+        off_action.setEnabled(bool(with_random))
+        menu.addSeparator()
+        menu.addAction(icon(G_ADD), "Add registers...", self.add_registers)
+        remove_action = menu.addAction(icon(G_DELETE), "Remove", self.remove_selected)
+        remove_action.setEnabled(bool(selected))
+        menu.exec(self.registers_table.viewport().mapToGlobal(pos))
+
+    def configure_random(self, defs=None):
+        defs = defs or self.selected_defs()
+        if not defs:
+            QMessageBox.information(self, "Random Values", "Select the registers that should get random values.")
+            return
+        dialog = RandomValueDialog(defs, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted or not dialog.configs:
+            return
+        for d, cfg in dialog.configs.items():
+            d.random = cfg
+            self.random_due.pop(d, None) # pierwsza zmiana od razu
+        self.rebuild_table()
+        self.set_status(f"Random values enabled for {len(defs)} register(s).")
+
+    def disable_random(self, defs):
+        for d in defs:
+            d.random = None
+        self.rebuild_table()
+        self.set_status(f"Random values stopped for {len(defs)} register(s).")
+
+    def on_random_timer(self):
+        """Losowe zmiany wartości - każdy rejestr ze swoim interwałem."""
+        if not self.random_run_cb.isChecked():
+            return
+        now = time.monotonic()
+        with self.store.lock:
+            defs = [d for d in self.store.defs if d.random]
+        due_times = {}
+        changed = False
+        for d in defs:
+            interval = d.random.interval_ms / 1000.0
+            due = self.random_due.get(d)
+            if due is None or now >= due:
+                try:
+                    self.store.set_value(d, random_value(d, d.random))
+                    changed = True
+                except (ValueError, TypeError):
+                    pass
+                # równy rytm; po pauzie/przeciążeniu bez nadrabiania zaległych zmian
+                due = due + interval if due is not None and now - due < interval else now + interval
+            due_times[d] = due
+        self.random_due = due_times
+        if changed:
+            self.store.dirty = True # tabela odświeżana przez refresh_timer (maks. 4 razy na sekundę)
+
     def remove_selected(self):
         selected = self.selected_defs()
         if not selected:
@@ -1709,8 +2199,10 @@ class ModbusSlaveApp(QMainWindow):
     # Format: slave_id;table;address;data_type;byte_order;value;description
     # Import automatycznie rozpoznaje separator (',' ';' lub tab) i akceptuje przecinek dziesiętny.
     # Kolumna slave_id jest opcjonalna - brak oznacza domyślny Slave ID.
+    # Kolumny random_* (opcjonalne) - generator losowych wartości; pusty random_interval_ms = wyłączony.
 
-    CSV_COLUMNS = ["slave_id", "table", "address", "data_type", "byte_order", "value", "description"]
+    CSV_COLUMNS = ["slave_id", "table", "address", "data_type", "byte_order", "value", "description",
+                   "random_min", "random_max", "random_interval_ms", "random_decimals"]
 
     def export_csv(self):
         if not self.store.defs:
@@ -1723,7 +2215,8 @@ class ModbusSlaveApp(QMainWindow):
         try:
             with self.store.lock:
                 rows = [[d.slave_id, TABLE_CSV_NAMES[d.table], d.address, d.dtype, d.order,
-                         format_value(d.dtype, self.store.get_value(d)), d.description] for d in self.store.defs]
+                         format_value(d.dtype, self.store.get_value(d)), d.description] + self.random_csv_cells(d)
+                        for d in self.store.defs]
             with open(path, "w", newline="", encoding="utf-8-sig") as f:
                 writer = csv.writer(f, delimiter=";")
                 writer.writerow(self.CSV_COLUMNS)
@@ -1732,6 +2225,37 @@ class ModbusSlaveApp(QMainWindow):
             QMessageBox.critical(self, "Export CSV", f"Cannot write file: {e}")
             return
         self.set_status(f"Exported {len(rows)} register(s) to {path}")
+
+    @staticmethod
+    def random_csv_cells(d):
+        cfg = d.random
+        if cfg is None:
+            return ["", "", "", ""]
+        if d.dtype == "BOOL":
+            return ["", "", cfg.interval_ms, ""]
+        return [format_value(d.dtype, cfg.minimum), format_value(d.dtype, cfg.maximum), cfg.interval_ms,
+                cfg.decimals if d.dtype.startswith("FLOAT") else ""]
+
+    @staticmethod
+    def parse_random(dtype, order, cell):
+        """Konfiguracja generatora z kolumn random_* (None - brak)."""
+        interval_text = cell("random_interval_ms")
+        if not interval_text:
+            return None
+        interval = parse_value("UINT32", interval_text)
+        if interval < RANDOM_MIN_INTERVAL_MS:
+            raise ValueError(f"random_interval_ms must be at least {RANDOM_MIN_INTERVAL_MS}")
+        if dtype == "BOOL":
+            return RandomConfig(False, True, interval)
+        if not cell("random_min") or not cell("random_max"):
+            raise ValueError("random_min and random_max are required when random_interval_ms is set")
+        minimum, maximum = parse_value(dtype, cell("random_min")), parse_value(dtype, cell("random_max"))
+        if minimum > maximum:
+            raise ValueError("random_min is greater than random_max")
+        for v in (minimum, maximum):
+            value_to_registers(dtype, order, v)
+        decimals = parse_value("UINT16", cell("random_decimals")) if cell("random_decimals") else 2
+        return RandomConfig(minimum, maximum, interval, min(decimals, 6))
 
     @staticmethod
     def parse_csv_rows(text, default_slave=1):
@@ -1784,8 +2308,9 @@ class ModbusSlaveApp(QMainWindow):
                 value = parse_value(dtype, cell(row, "value"))
                 if dtype != "BOOL":
                     value_to_registers(dtype, order, value)
-                result.append((RegisterDef(table, address, dtype, order, cell(row, "description"), slave_id=slave),
-                               value, line_no))
+                random_cfg = ModbusSlaveApp.parse_random(dtype, order, lambda name: cell(row, name))
+                result.append((RegisterDef(table, address, dtype, order, cell(row, "description"), slave_id=slave,
+                                           random=random_cfg), value, line_no))
             except ValueError as e:
                 errors.append(f"Line {line_no}: {e}")
         return result, errors
@@ -1842,7 +2367,7 @@ class ModbusSlaveApp(QMainWindow):
         if self.server:
             self.server.stop()
             self.server = None
-        self.log_window.close()
+        self.random_timer.stop()
         super().closeEvent(event)
 
 

@@ -3,7 +3,8 @@
 # pymss – Python Modbus Slave Simulator
 
 Symulator urządzeń **Modbus slave** z interfejsem graficznym (PyQt6). Pozwala zasymulować jedno lub wiele urządzeń
-na jednej magistrali, podejrzeć każdą ramkę w oknie logów i zapisać mapę rejestrów do pliku CSV.
+na jednej magistrali, generować losowe wartości rejestrów, podejrzeć każdą ramkę w logu transmisji
+i zapisać mapę rejestrów do pliku CSV.
 
 Narzędzie siostrzane: [pymms](https://github.com/exoper7/pymms) – symulator Modbus **master**. Obie aplikacje
 interpretują typy danych i kolejność bajtów w ten sam sposób, więc dobrze się uzupełniają.
@@ -14,12 +15,14 @@ interpretują typy danych i kolejność bajtów w ten sam sposób, więc dobrze 
 
 - **Modbus TCP** (serwer, wielu masterów jednocześnie) oraz **Modbus RTU** przez porty COM.
 - **Wiele urządzeń na jednej magistrali** – każdy rejestr ma własny Slave ID, każde urządzenie ma osobną pamięć.
-- **Okno logów transmisji** – surowe ramki HEX ze znacznikiem czasu (ms), kierunkiem RX/TX i dekodowaniem
+- **Losowe wartości** wybranych rejestrów – zakres min/max i częstotliwość zmian ustawiane osobno dla każdego rejestru.
+- **Log transmisji** pod tabelą rejestrów – surowe ramki HEX ze znacznikiem czasu (ms), kierunkiem RX/TX i dekodowaniem
   (MBAP, kod funkcji, adres, ilość, wartości, wyjątki).
 - **Typy danych** BOOL, (U)INT16, (U)INT32, FLOAT32, (U)INT64, FLOAT64 i **kolejność bajtów** ABCD / CDAB / BADC / DCBA.
 - **Import i eksport mapy rejestrów z/do CSV**.
 - Konfigurowalna reakcja na zapytania o **niezdefiniowane rejestry**: zera / brak odpowiedzi / wyjątek 02.
-- Opóźnienie odpowiedzi, podświetlanie rejestrów zapisanych przez mastera, statystyki na pasku statusu.
+- Opóźnienie odpowiedzi, podświetlanie rejestrów zapisanych przez mastera, statystyki w panelu bocznym.
+- Ciemny interfejs w stylu pymms, z niebieskim kolorem wiodącym (pymms jest zielony, więc łatwo je odróżnić).
 
 ## Wymagania i uruchomienie
 
@@ -42,42 +45,46 @@ pyinstaller pymss.spec
 
 ## Instrukcja obsługi
 
-### 1. Połączenie (Connection Configuration)
+### 1. Połączenie (górny pasek)
 
 | Pole | Opis |
 |---|---|
-| **Type** | `RTU (Serial)` – port COM, `TCP/IP` – serwer Modbus TCP |
-| **COM Port, Baud Rate, Parity, Data Bits, Stop Bits** | Parametry portu szeregowego (RTU). Przycisk **↻** odświeża listę portów. |
-| **Listen IP, Port** | Adres i port nasłuchu (TCP). `0.0.0.0` – wszystkie interfejsy, `127.0.0.1` – tylko lokalnie. Domyślny port Modbus to 502. |
+| **RTU / TCP** | `RTU` – port COM, `TCP` – serwer Modbus TCP |
+| **Port COM, prędkość, bity danych, parzystość, bity stopu** | Parametry portu szeregowego (RTU). Przycisk odświeżania obok listy aktualizuje porty. |
+| **Listen on : port** | Adres i port nasłuchu (TCP). `0.0.0.0` – wszystkie interfejsy, `127.0.0.1` – tylko lokalnie. Domyślny port Modbus to 502. |
 
-**Start Server** uruchamia symulator, **Stop Server** go zatrzymuje. Parametrów połączenia nie można zmieniać,
-gdy serwer pracuje.
+**Start** uruchamia symulator, a ten sam przycisk (**Stop**) go zatrzymuje. Po prawej stronie paska widać stan
+serwera. Parametrów połączenia nie można zmieniać, gdy serwer pracuje.
 
 > Przy porcie 502 Zapora systemu Windows może zapytać o zgodę na nasłuch. Do testów lokalnych możesz użyć
 > innego portu, np. 1502.
 
-### 2. Ustawienia slave'a (Slave Settings)
+### 2. Panel boczny
 
-Wszystkie ustawienia z tej sekcji można zmieniać w trakcie pracy serwera.
+Ustawienia z sekcji **SLAVE SETTINGS** można zmieniać w trakcie pracy serwera.
 
 | Pole | Opis |
 |---|---|
 | **Default Slave ID** | Slave ID nadawany nowym rejestrom i wierszom CSV bez kolumny `slave_id`. To urządzenie odpowiada zawsze, nawet bez zdefiniowanych rejestrów. |
+| **Response delay** | Sztuczne opóźnienie odpowiedzi, przydatne do testowania timeoutów mastera. |
+| **Undefined registers** | Reakcja na zapytanie obejmujące choć jeden niezdefiniowany adres: **Respond with zeros** (odczyt zwraca 0, zapis jest przyjmowany), **Ignore request** (brak odpowiedzi, master dostaje timeout), **Respond with exception 02** (Illegal Data Address). |
 | **Respond to any Unit ID** | Zapytania do Unit ID, dla którego nie ma symulowanego urządzenia, obsługuje urządzenie domyślne. |
-| **Response Delay (ms)** | Sztuczne opóźnienie odpowiedzi, przydatne do testowania timeoutów mastera. |
-| **Undefined Registers** | Reakcja na zapytanie obejmujące choć jeden niezdefiniowany adres: **Respond with zeros** (odczyt zwraca 0, zapis jest przyjmowany), **Ignore request** (brak odpowiedzi, master dostaje timeout), **Respond with exception 02** (Illegal Data Address). |
-| **Transmission Log** | Otwiera okno logów transmisji. |
+| **Generate random values** | Uruchamia albo wstrzymuje wszystkie generatory losowych wartości (patrz punkt 5). |
 
-### 3. Mapa rejestrów (Register Map)
+Sekcja **STATISTICS** pokazuje liczbę zapytań, odpowiedzi, wyjątków, błędów, zignorowanych zapytań
+i podłączonych klientów TCP.
 
-- **Add...** – dodaje jeden lub wiele kolejnych rejestrów tego samego typu. Okno podpowiada pierwszy wolny adres
+### 3. Mapa rejestrów
+
+- **Add** – dodaje jeden lub wiele kolejnych rejestrów tego samego typu. Okno podpowiada pierwszy wolny adres
   dla wybranego urządzenia i tabeli. Dla typów 32- i 64-bitowych kolejne pozycje są rozmieszczane co 2 lub 4 rejestry.
-- **Edit...** albo dwuklik na dowolnej kolumnie poza wartością – edycja definicji (Slave ID, tabela, adres, typ,
+- **Edit** albo dwuklik na dowolnej kolumnie poza wartością – edycja definicji (Slave ID, tabela, adres, typ,
   kolejność bajtów, opis). Tak można też przenieść rejestr do innego urządzenia.
 - Dwuklik na kolumnie **Value** lub **Raw Value** – zmiana samej wartości.
-- **Remove** albo klawisz **Delete** – usuwa zaznaczone wiersze. **Clear All** czyści całą mapę.
+- **Remove** albo klawisz **Delete** – usuwa zaznaczone wiersze. **Clear all** czyści całą mapę.
+- Prawy przycisk myszy na tabeli otwiera menu: zmiana wartości, edycja definicji, losowe wartości, usuwanie.
 - Filtry **Slave** i **Show** pokazują rejestry wybranego urządzenia lub wybranej tabeli.
-- Rejestry zapisane przez mastera podświetlają się na żółto przez ok. 1,5 s.
+- Rejestry zapisane przez mastera podświetlają się na pomarańczowo przez ok. 1,5 s.
 
 <img src="docs/pymss_add_dialog.png" alt="Okno dodawania rejestrów" width="380">
 
@@ -94,30 +101,50 @@ obsługiwanych urządzeń jest widoczna na pasku statusu.
   *Respond to any Unit ID*.
 - Broadcast RTU (Unit ID 0) wykonują wszystkie symulowane urządzenia, bez odpowiedzi, zgodnie ze specyfikacją.
 
-### 5. Okno logów transmisji
+### 5. Losowe wartości
 
-![Okno logów transmisji](docs/pymss_log.png)
+Zaznacz jeden lub więcej rejestrów i kliknij **Random** (albo wybierz **Random values...** z menu pod prawym
+przyciskiem myszy). Ustaw:
+
+- **Minimum** i **Maximum** – zakres, z którego losowana jest nowa wartość (włącznie z granicami),
+- **Decimals (float)** – zaokrąglenie dla FLOAT32 / FLOAT64,
+- **Change every** – co ile milisekund wartość się zmienia (od 100 ms).
+
+<img src="docs/pymss_random.png" alt="Okno losowych wartości" width="380">
+
+- Rejestry bitowe (BOOL) dostają losowo True/False, więc zakres ich nie dotyczy.
+- Zakres jest sprawdzany względem typu rejestru, np. UINT16 przyjmie tylko liczby całkowite 0–65535.
+- Kolumna **RANDOM** w tabeli pokazuje zakres i interwał. **Stop random values** w menu wyłącza generator
+  dla zaznaczonych rejestrów.
+- Opcja **Generate random values** w panelu bocznym wstrzymuje wszystkie generatory naraz, bez utraty ustawień.
+- Generator działa także przy zatrzymanym serwerze. Jeśli master zapisze rejestr z włączonym generatorem,
+  przy następnej zmianie wartość zostanie nadpisana losową.
+
+### 6. Log transmisji
+
+Log jest pod tabelą rejestrów. Przycisk **Log** na pasku narzędzi pokazuje go albo ukrywa.
 
 Każda linia zawiera czas z dokładnością do milisekundy, kierunek (**RX** – zapytanie od mastera, **TX** – odpowiedź),
 kanał (port COM albo adres IP:port klienta), długość i pełną ramkę w HEX. Pod ramką jest jej rozkodowanie.
 
-- Filtry **RX / TX / Info / Errors** i opcja **Decode frames**.
-- **Pause** wstrzymuje dopisywanie, a **Auto-scroll** przewija log do najnowszego wpisu.
+- Filtry **RX / TX / Info / Errors** i przełącznik **Decode**.
+- **Pause** wstrzymuje dopisywanie, a **Follow** przewija log do najnowszego wpisu.
 - **Max lines** ogranicza liczbę linii, najstarsze są usuwane.
-- **Save...** zapisuje log do pliku tekstowego.
+- **Save** zapisuje log do pliku tekstowego.
 - W trybie RTU w logu pojawiają się też błędy CRC, niepełne ramki i odrzucone bajty.
 
-### 6. Import i eksport CSV
+### 7. Import i eksport CSV
 
-**Export CSV...** zapisuje mapę rejestrów razem z aktualnymi wartościami. **Import CSV...** wczytuje plik i pyta,
+**Export** zapisuje mapę rejestrów razem z aktualnymi wartościami i ustawieniami losowych wartości.
+**Import** wczytuje plik i pyta,
 czy zastąpić obecną mapę, czy dopisać rejestry do niej. Przykład: [example_registers.csv](example_registers.csv).
 
 ```csv
-slave_id;table;address;data_type;byte_order;value;description
-1;holding_register;0;UINT16;ABCD;1500;Speed setpoint [rpm]
-1;holding_register;1;FLOAT32;CDAB;50.5;Pressure setpoint [bar]
-1;coil;0;BOOL;ABCD;True;Pump 1 run command
-2;input_register;0;FLOAT32;CDAB;230.4;Meter 2 - voltage L1 [V]
+slave_id;table;address;data_type;byte_order;value;description;random_min;random_max;random_interval_ms;random_decimals
+1;holding_register;0;UINT16;ABCD;1500;Speed setpoint [rpm];;;;
+1;holding_register;1;FLOAT32;CDAB;50.5;Pressure setpoint [bar];;;;
+1;coil;0;BOOL;ABCD;True;Pump 1 run command;;;2000;
+2;input_register;0;FLOAT32;CDAB;230.4;Meter 2 - voltage L1 [V];225;235;500;1
 ```
 
 | Kolumna | Wymagana | Wartości |
@@ -129,7 +156,11 @@ slave_id;table;address;data_type;byte_order;value;description
 | `byte_order` | nie | `ABCD`, `CDAB`, `BADC`, `DCBA`, domyślnie `ABCD` |
 | `value` | nie | liczba, `0x..` lub `True`/`False`. Akceptowany jest przecinek dziesiętny. |
 | `description` | nie | dowolny tekst |
+| `random_interval_ms` | nie | interwał losowych zmian w ms (od 100). Puste – brak losowych wartości. |
+| `random_min`, `random_max` | gdy jest `random_interval_ms` | zakres losowania (dla BOOL pomijany) |
+| `random_decimals` | nie | zaokrąglenie wartości FLOAT, domyślnie 2 |
 
+- Pliki bez kolumn `random_*` (np. z wcześniejszych wersji) wczytują się bez zmian.
 - Separator (`;`, `,` lub tabulator) jest wykrywany automatycznie, a kolumny mogą być w dowolnej kolejności.
 - Eksport używa separatora `;`, żeby polska wersja Excela otwierała plik poprawnie.
 - Wiersze zaczynające się od `#` są pomijane. Błędne wiersze są pomijane, a program wyświetla ich listę.
